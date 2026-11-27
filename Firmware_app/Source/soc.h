@@ -67,20 +67,8 @@ static inline float SOC_read_motor_temp(void)
     return calculate_temperature(r, 10000, 3950, 298.15);
 }
 
-static inline float SOC_read_iphase_a(void)
-{
-    return (float) (READ_IPHASE_A_ADC() - phase_a_adc_offset) * I_SCALE;
-}
-
-static inline float SOC_read_iphase_b(void)
-{
-    return (float) (READ_IPHASE_B_ADC() - phase_b_adc_offset) * I_SCALE;
-}
-
-static inline float SOC_read_iphase_c(void)
-{
-    return (float) (READ_IPHASE_C_ADC() - phase_c_adc_offset) * I_SCALE;
-}
+void SOC_read_phase_currents(float *ia, float *ib, float *ic);
+void SOC_prepare_current_sampling(void);
 
 static inline void set_a_duty(uint32_t duty)
 {

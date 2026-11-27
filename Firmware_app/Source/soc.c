@@ -6,6 +6,8 @@ int16_t  phase_b_adc_offset = 0;
 int16_t  phase_c_adc_offset = 0;
 
 volatile uint8_t g_current_sample_window_enabled = 0u;
+static volatile bool pair_allowed;
+static bool four_ranks, previous_window_wide, use_pair;
 
 /* Called after SN decoding; TIMER0 must already be initialized. */
 void SOC_config_current_sampling(eBranchType branch)
@@ -14,10 +16,66 @@ void SOC_config_current_sampling(eBranchType branch)
     /* Keep trigger timing and ISR window selection consistent. */
     __disable_irq();
     g_current_sample_window_enabled = (branch == BRANCH_A2_XINZHI);
+    pair_allowed = (branch == BRANCH_A2_XINZHI || branch == BRANCH_A2_JIEKE_WHEEL);
+    previous_window_wide = false;
+    use_pair = false;
     timer_channel_output_pulse_value_config(TIMER0, TIMER_CH_3,
         PWM_PERIOD_CYCLES_DIV - (g_current_sample_window_enabled
             ? CURRENT_SAMPLE_TRIGGER_ADVANCE_TICKS
             : CURRENT_SAMPLE_LEGACY_ADVANCE_TICKS));
+    __set_PRIMASK(primask);
+}
+
+void SOC_read_phase_currents(float *ia, float *ib, float *ic)
+{
+    const bool paired = use_pair;
+    int a = READ_IPHASE_A_ADC() - phase_a_adc_offset;
+    int b = READ_IPHASE_B_ADC() - phase_b_adc_offset;
+    int c = READ_IPHASE_C_ADC() - phase_c_adc_offset;
+    float scale;
+    if (paired) {
+        a += (int)ADC_IDATA2(ADC0) - phase_a_adc_offset;
+        b += (int)ADC_IDATA3(ADC0) - phase_b_adc_offset;
+        c += (int)ADC_IDATA2(ADC1) - phase_c_adc_offset;
+    }
+    scale = paired ? 0.5f * I_SCALE : I_SCALE;
+    *ia = (float)a * scale;
+    *ib = (float)b * scale;
+    *ic = (float)c * scale;
+}
+
+/* Called after computing the next PWM compares. The active and preloaded
+   duties can differ; both windows must be wide before using a second sample. */
+void SOC_prepare_current_sampling(void)
+{
+    const uint32_t limit = PWM_PERIOD_CYCLES_DIV - CURRENT_SAMPLE_PAIR_MARGIN_TICKS;
+    if (!pair_allowed && !four_ranks) return;
+    bool wide = pair_allowed && TIMER_CH0CV(TIMER0) < limit &&
+                TIMER_CH1CV(TIMER0) < limit && TIMER_CH2CV(TIMER0) < limit;
+    bool request = wide && previous_window_wide;
+    previous_window_wide = wide;
+    /* Discard the extra ranks immediately on narrowing, and for the first
+       conversion after enabling them (a prior EOIC may already be pending). */
+    use_pair = request && four_ranks;
+    if (request == four_ranks) return;
+
+    uint32_t primask = __get_PRIMASK();
+    __disable_irq();
+    /* Stay away from either side of the trigger even if this ISR ran late. */
+    if (TIMER_CNT(TIMER0) < limit) {
+        /* Injected ranks are right-aligned in ISQ. ADC0 uses A,B or A,B,A,B;
+           ADC1 uses C or C,C,C,C. Matching ranks are 52 ADC clocks apart. */
+        if (request) {
+            ADC_CTL0(ADC1) |= ADC_CTL0_SM;
+            ADC_ISQ(ADC1) = ISQ_IL(3u) | (2u << 15) | (2u << 10) | (2u << 5) | 2u;
+            ADC_ISQ(ADC0) = ISQ_IL(3u) | (1u << 15) | (1u << 5);
+        } else {
+            ADC_ISQ(ADC0) = ISQ_IL(1u) | (1u << 15);
+            ADC_ISQ(ADC1) = (2u << 15);
+            ADC_CTL0(ADC1) &= ~ADC_CTL0_SM;
+        }
+        four_ranks = request;
+    }
     __set_PRIMASK(primask);
 }
 

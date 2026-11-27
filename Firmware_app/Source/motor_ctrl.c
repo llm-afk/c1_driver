@@ -50,6 +50,7 @@ static void servo_loop(void);
 // 公共参数（所有分支共用）
 #define R_KALMAN_Q           (3e-7f)     // 过程噪声 @1kHz
 #define R_KALMAN_R_BASE      (0.01f)     // 测量噪声基值 @I=1A
+#define R_EST_HOLD_TICKS     800U        // consecutive 1 ms samples before resistance estimation
 #define R_EST_I_MIN2         (100.0f)    // I²阈值=|I|<10A→冷却
 #define C2_PRO_XINZHI_R_EST_I_MIN2 (900.0f) // [A^2] squared d-q current, strictly >30 A
 #define R_EST_OUTPUT_W_MAX   (0.04f)     // [输出轴 rad/s] 估温速度门槛
@@ -136,7 +137,7 @@ static void estimate_phase_resistance(void)
     static uint8_t raw_temp_anomaly_count = 0;
     p += R_KALMAN_Q;
 
-    // 堵转条件持续200ms后才启用Kalman，滤除瞬态误判
+    // 堵转条件连续满足确认时长后才启用Kalman，滤除瞬态误判
     static uint16_t stall_hold_tick = 0;
     const bool is_a2_xinzhi = (g_current_branch == BRANCH_A2_XINZHI);
     const float output_speed_limit = is_a2_xinzhi
@@ -150,7 +151,7 @@ static void estimate_phase_resistance(void)
     const float phase_speed_limit = output_speed_limit * MOTOR_POLE_PAIRS * g_gear_ratio;
     if(current_ready && torque_ready && fabsf(Encoder.phase_vel) < phase_speed_limit)
     {
-        if(stall_hold_tick < 200) {
+        if(stall_hold_tick < R_EST_HOLD_TICKS) {
             stall_hold_tick++;
         }
     }
@@ -161,7 +162,7 @@ static void estimate_phase_resistance(void)
         raw_temp_anomaly_count = 0;
     }
 
-    if(stall_hold_tick >= 200)
+    if(stall_hold_tick >= R_EST_HOLD_TICKS)
     {
         // 反电动势/换相瞬态可能使 R_raw 瞬间异常；只检查温度变化率。
         bool raw_valid = false;
@@ -1485,6 +1486,8 @@ void MC_high_priority_task(void)
         return;
     }
 
+    SOC_read_phase_currents(&MotorControl.Ia, &MotorControl.Ib, &MotorControl.Ic);
+
     static uint8_t tick = 0;
     if(++tick >= 10){
         tick = 0;
@@ -1494,10 +1497,6 @@ void MC_high_priority_task(void)
     float vbus_new = SOC_read_vbus();
     MotorControl.BusVoltage = 0.4852f * vbus_new + 0.5148f * MotorControl.BusVoltage;
     MotorControl.MaxModulateVoltage = ONE_BY_SQRT3 * MotorControl.BusVoltage * MAX_MODULATION;
-
-    MotorControl.Ia = SOC_read_iphase_a();
-    MotorControl.Ib = SOC_read_iphase_b();
-    MotorControl.Ic = SOC_read_iphase_c();
 
     // Clarke transform
     MotorControl.Ialpha = MotorControl.Ia;
@@ -1531,6 +1530,7 @@ void MC_high_priority_task(void)
     }
 
     estimate_phase_resistance();
+    SOC_prepare_current_sampling();
 }
 
 static inline void current_ctrl_loop(void)

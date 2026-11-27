@@ -331,9 +331,136 @@ static bool mt6816_parity_valid(uint16_t data)
     return (data & 1u) == 0u;
 }
 
+/* Raw-angle validation: a 100-count/50-us hard travel bound plus a
+ * speed-dependent prediction gate. Estimate speed only from accepted raw
+ * samples, independently of the control PLL and of the other encoder.
+ * Use elapsed time for auxiliary (2 kHz) and extra calibration reads.
+ * SysTick and TIMER0 both run at 120 MHz on this board. */
+#define MT6816_MAX_STEP_COUNTS     100u
+#define MT6816_NOISE_COUNTS        10u
+#define MT6816_STEP_TICKS          (TIMER0_CLK_MHz * 50u)
+#define MT6816_SPEED_MARGIN        0.3f
+#define MT6816_SPEED_FILTER_TICKS  (TIMER0_CLK_MHz * 500u)
+#define MT6816_ACCEL_TIME_TICKS    (TIMER0_CLK_MHz * 20000u)
+#define MT6816_HALF_TURN_TICKS     ((ENCODER_CPR_DIV * MT6816_STEP_TICKS + \
+                                   MT6816_MAX_STEP_COUNTS - 1u) / MT6816_MAX_STEP_COUNTS)
+/* At this cap both maximum travel and acceleration uncertainty cover
+ * half a turn. Recovery must not depend on the configured noise floor. */
+#define MT6816_MAX_AGE_TICKS       ((MT6816_ACCEL_TIME_TICKS > 2u * MT6816_HALF_TURN_TICKS) \
+                                  ? MT6816_ACCEL_TIME_TICKS : 2u * MT6816_HALF_TURN_TICKS)
+
+typedef struct {
+    int32_t angle;
+    int32_t candidate;
+    uint32_t timestamp;
+    uint32_t age_ticks;
+    float step_velocity;          /* signed counts per 50 us */
+    int32_t speed_delta;
+    uint32_t speed_ticks;
+    bool speed_valid;
+} tMT6816Filter;
+
+static int32_t mt6816_filter_sample(tMT6816Filter *filter, uint16_t data,
+                                   uint32_t timestamp)
+{
+    /* SysTick is a 24-bit down-counter. Accumulate across rejected reads
+     * so a lost frame cannot make the next real displacement look too big. */
+    uint32_t elapsed = (filter->timestamp - timestamp) & 0x00FFFFFFu;
+    filter->timestamp = timestamp;
+    if (elapsed >= MT6816_MAX_AGE_TICKS - filter->age_ticks) {
+        filter->age_ticks = MT6816_MAX_AGE_TICKS;
+    } else {
+        filter->age_ticks += elapsed;
+    }
+
+    if (!mt6816_parity_valid(data)) {
+        if (filter->angle < 0) filter->candidate = -1;
+        return filter->angle;
+    }
+
+    int32_t angle = data >> 2;
+    if (filter->angle < 0 && filter->candidate < 0) {
+        /* Do not let a single first frame establish the startup position. */
+        filter->candidate = angle;
+        filter->age_ticks = 0;
+        return -1;
+    }
+
+    int32_t previous = filter->angle < 0 ? filter->candidate : filter->angle;
+    int32_t delta = angle - previous;
+    if (delta > ENCODER_CPR_DIV) delta -= ENCODER_CPR;
+    else if (delta < -ENCODER_CPR_DIV) delta += ENCODER_CPR;
+
+    /* Absolute travel bound; the age cap keeps this product below 2^32. */
+    int32_t limit = (int32_t)((filter->age_ticks * MT6816_MAX_STEP_COUNTS +
+                              MT6816_STEP_TICKS - 1u) / MT6816_STEP_TICKS);
+    if (limit < 1) limit = 1;
+    if (ABS(delta) > limit) {
+        if (filter->angle < 0) {
+            filter->candidate = angle;
+            filter->age_ticks = 0;
+        }
+        return filter->angle;
+    }
+
+    if (filter->speed_valid) {
+        float periods = (float)filter->age_ticks / MT6816_STEP_TICKS;
+        float prediction = filter->step_velocity * periods;
+        float residual = (float)delta - prediction;
+        while (residual > ENCODER_CPR_DIV) residual -= ENCODER_CPR;
+        while (residual < -ENCODER_CPR_DIV) residual += ENCODER_CPR;
+
+        /* Assume 0 -> maximum speed in 20 ms. Include the 0.5-ms speed
+         * estimator lag and acceleration during the observation gap.
+         * Noise is an angle allowance, not a rate scaled by sample time. */
+        const float accel_step = (float)(MT6816_MAX_STEP_COUNTS * MT6816_STEP_TICKS) /
+                                 MT6816_ACCEL_TIME_TICKS;
+        const float lag_periods = (float)MT6816_SPEED_FILTER_TICKS / MT6816_STEP_TICKS;
+        float allowance = MT6816_NOISE_COUNTS + MT6816_SPEED_MARGIN * fabsf(prediction) +
+                          accel_step * periods * (lag_periods + 0.5f * periods);
+        if (fabsf(residual) > allowance) return filter->angle;
+    }
+
+    /* Nothing above this point may update speed from a rejected sample.
+     * A long gap can hide complete turns, so reseed speed from subsequent
+     * accepted short-interval samples instead of an ambiguous delta. */
+    if (filter->age_ticks >= MT6816_HALF_TURN_TICKS) {
+        filter->speed_valid = false;
+        filter->step_velocity = 0.0f;
+        filter->speed_delta = 0;
+        filter->speed_ticks = 0;
+    } else if (filter->age_ticks > 0u) {
+        if (filter->speed_valid) {
+            float measured_step = (float)delta * MT6816_STEP_TICKS / filter->age_ticks;
+            measured_step = CLAMP(measured_step, -(float)MT6816_MAX_STEP_COUNTS,
+                                 (float)MT6816_MAX_STEP_COUNTS);
+            float alpha = (float)filter->age_ticks /
+                          (MT6816_SPEED_FILTER_TICKS + filter->age_ticks);
+            filter->step_velocity += alpha * (measured_step - filter->step_velocity);
+        } else {
+            /* Seed over 0.5 ms: a few counts between near-simultaneous
+             * calibration reads must not masquerade as a high speed. */
+            filter->speed_delta += delta;
+            filter->speed_ticks += filter->age_ticks;
+            if (filter->speed_ticks >= MT6816_SPEED_FILTER_TICKS) {
+                float seed = (float)filter->speed_delta * MT6816_STEP_TICKS / filter->speed_ticks;
+                filter->step_velocity = CLAMP(seed, -(float)MT6816_MAX_STEP_COUNTS,
+                                             (float)MT6816_MAX_STEP_COUNTS);
+                filter->speed_valid = true;
+                filter->speed_delta = 0;
+                filter->speed_ticks = 0;
+            }
+        }
+    }
+
+    filter->angle = angle;
+    filter->age_ticks = 0;
+    return angle;
+}
+
 int32_t ENCODER_EX_read(void)
 {
-    static int32_t last_valid_angle = -1;
+    static tMT6816Filter filter = { -1, -1, 0, 0, 0.0f, 0, 0, false };
     uint16_t data[2];
     uint16_t sample_data;
     
@@ -351,15 +478,12 @@ int32_t ENCODER_EX_read(void)
     
     sample_data = ((data[0] & 0x00FF) << 8) | (data[1] & 0x00FF);
     
-    if (mt6816_parity_valid(sample_data)) {
-        last_valid_angle = sample_data >> 2;
-    }
-    return last_valid_angle;
+    return mt6816_filter_sample(&filter, sample_data, get_timestamp());
 }
 
 int32_t ENCODER_read(void)
 {
-    static int32_t last_valid_angle = -1;
+    static tMT6816Filter filter = { -1, -1, 0, 0, 0.0f, 0, 0, false };
     uint16_t data[2];
     uint16_t sample_data;
     
@@ -377,10 +501,7 @@ int32_t ENCODER_read(void)
     
     sample_data = ((data[0] & 0x00FF) << 8) | (data[1] & 0x00FF);
     
-    if (mt6816_parity_valid(sample_data)) {
-        last_valid_angle = sample_data >> 2;
-    }
-    return last_valid_angle;
+    return mt6816_filter_sample(&filter, sample_data, get_timestamp());
 }
 float raw_rad_data = 0.0f;
 	int init_in;
