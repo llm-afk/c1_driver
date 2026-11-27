@@ -1464,6 +1464,12 @@ static inline void motor_mit_control(void)
     }
 
     pos_err = (MotorControl.pos_set - raw_rad_data)/1.0f;
+    if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+        /* Circular position control: shortest error in [-pi, pi). */
+        pos_err = fmodf(pos_err, M_2PI);
+        if (pos_err >= M_PI) pos_err -= M_2PI;
+        else if (pos_err < -M_PI) pos_err += M_2PI;
+    }
     vel_err = (MotorControl.velocity_set - Velocity_Filtered)/1.0f;
 
 

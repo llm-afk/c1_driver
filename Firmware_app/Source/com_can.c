@@ -253,6 +253,11 @@ static void parse_frame(CanFrame *frame)
                 feedback_pos = -feedback_pos;
                 feedback_vel = -feedback_vel;
             }
+            if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+                /* Normalize AFTER polarity conversion for both MIT replies. */
+                if (feedback_pos < 0.0f) feedback_pos += M_2PI;
+                if (feedback_pos >= M_2PI) feedback_pos -= M_2PI;
+            }
             *(float*)&frame->data[0] = feedback_pos;
             *(float*)&frame->data[4] = feedback_vel;
             *(float*)&frame->data[8] = ACTUAL_TORQUE; 
@@ -310,6 +315,11 @@ static void parse_frame(CanFrame *frame)
             {
                 feedback_pos = -feedback_pos;
                 feedback_vel = -feedback_vel;
+            }
+            if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+                /* Normalize AFTER polarity conversion for both MIT replies. */
+                if (feedback_pos < 0.0f) feedback_pos += M_2PI;
+                if (feedback_pos >= M_2PI) feedback_pos -= M_2PI;
             }
             *(float*)&frame->data[0] = feedback_pos;
             *(float*)&frame->data[4] = feedback_vel;

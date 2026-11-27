@@ -674,6 +674,10 @@ void multi_encoder(void)
         int16_t enc_err = enc_err_mes - enc_err_config;  
         
         pos_fast_offset = enc_err / ((((float)g_multi_sec_gear - (float)g_multi_pri_gear) / (float)g_multi_sec_gear) * 65536.0f) * M_2PI; // 计算出转子上电瞬间相对零点的偏移
+        if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+            /* Keep the startup offset within one output revolution. */
+            pos_fast_offset = fmodf_pos(pos_fast_offset, M_2PI * g_gear_ratio);
+        }
         init = 1;
     }
 
@@ -691,9 +695,18 @@ void multi_encoder(void)
     if(enc_degree_delta > ENCODER_CPR_DIV) enc_degree_delta -= ENCODER_CPR;
     else if(enc_degree_delta < -ENCODER_CPR_DIV) enc_degree_delta += ENCODER_CPR;
     enc_degree_fast_sum += enc_degree_delta;
+    if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+        /* Reduce integer counts BEFORE conversion to float (wheel ratio: 5:1). */
+        const int32_t counts_per_turn = (int32_t)(ENCODER_CPR * g_gear_ratio);
+        if (enc_degree_fast_sum >= counts_per_turn) enc_degree_fast_sum -= counts_per_turn;
+        else if (enc_degree_fast_sum < 0) enc_degree_fast_sum += counts_per_turn;
+    }
     enc_degree_last = Encoder.count_in_cpr;
     
-    raw_rad_data = (pos_fast_offset + (enc_degree_fast_sum / (float)ENCODER_CPR * M_2PI)) / g_gear_ratio; 
+    raw_rad_data = (pos_fast_offset + (enc_degree_fast_sum / (float)ENCODER_CPR * M_2PI)) / g_gear_ratio;
+    if (g_current_branch == BRANCH_A2_JIEKE_WHEEL && raw_rad_data >= M_2PI) {
+        raw_rad_data -= M_2PI;
+    }
 }
 
 
