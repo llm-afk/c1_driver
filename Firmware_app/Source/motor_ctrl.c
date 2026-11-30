@@ -1548,6 +1548,7 @@ void MC_high_priority_task(void)
     }
 
     estimate_phase_resistance();
+    SOC_prepare_current_sampling();
 }
 
 static inline void current_ctrl_loop(void)

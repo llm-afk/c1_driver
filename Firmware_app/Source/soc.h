@@ -68,6 +68,7 @@ static inline float SOC_read_motor_temp(void)
 }
 
 void SOC_read_phase_currents(float *ia, float *ib, float *ic);
+void SOC_prepare_current_sampling(void);
 
 static inline void set_a_duty(uint32_t duty)
 {
