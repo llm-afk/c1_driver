@@ -1,3 +1,4 @@
+#include "wheel_diag.h"
 #include "od.h"
 #include "util.h"  
 #include "encoder.h"
@@ -427,6 +428,7 @@ uint8_t OD_write_2(uint16_t idx, uint8_t *data)
     // get entry
     OD_entry_t *entry = find_entry(idx);
 		if(idx == 0x2070){
+        WD_event(7,32);
 			*(uint16_t*)data = Encoder.raw;
 			flag_zero[0] = 1;
 			

@@ -1,3 +1,4 @@
+#include "wheel_diag.h"
 #include "com_can.h"
 #include "od.h"
 #include "dfu.h"
@@ -101,6 +102,7 @@ void COM_CAN_loop(void)
 {
     CanFrame frame;
 
+    WD_slow();
     // Rx loop
     if(fifoBuf_getData(rx_fifo, &frame, sizeof(CanFrame))){
         parse_frame(&frame);
@@ -144,11 +146,32 @@ void COM_CAN_loop(void)
 static inline void send_to_host_or_enqueue(CanFrame *tx_frame)
 {
     if(SOC_can_transmit(tx_frame)){
+        if (fifoBuf_getFree(tx_fifo) < sizeof(CanFrame)) WD_event(6,1);
         fifoBuf_putData(tx_fifo, tx_frame, sizeof(CanFrame));
     }
 }
 uint32_t dfu_expected_crc = 0;
 uint32_t dfu_actual_crc = 0;
+
+static void send_mit_feedback(CanFrame *frame)
+{
+    if (!WD_enabled()) {
+        frame->dlc = 16;
+        if (ERROR_CODE) { frame->dlc = 20; *(uint16_t*)&frame->data[16] = ERROR_CODE; }
+        send_to_host_or_enqueue(frame);
+        return;
+    }
+    uint16_t taken, word = WD_word(&taken), error = ERROR_CODE;
+    frame->dlc = 20;
+    frame->data[16] = error;
+    frame->data[17] = error >> 8;
+    frame->data[18] = word;
+    frame->data[19] = word >> 8;
+    if (SOC_can_transmit(frame) != 0) {
+        if (fifoBuf_getFree(tx_fifo) >= sizeof(*frame)) fifoBuf_putData(tx_fifo, frame, sizeof(*frame));
+        else { WD_restore(word,taken); WD_event(6,1); }
+    }
+}
 
 static void parse_frame(CanFrame *frame)
 {
@@ -176,7 +199,8 @@ static void parse_frame(CanFrame *frame)
 
                 frame->data[0] = CS_ERR;
                 				 if(idx == 0x2012){
-									MotorControl.current_mit =  *(float*)&frame->data[4];
+									WD_event(7,2);
+                                    MotorControl.current_mit =  *(float*)&frame->data[4];
 								}
                 if(cs == CS_R){
                     frame->data[0] = OD_read(idx, data);
@@ -220,6 +244,7 @@ static void parse_frame(CanFrame *frame)
         {
             if(GET_NODE_ID(frame->id) != mNodeID) break;
             mHeartbeatConsumerTick = get_tick();
+            if (frame->dlc != 16) WD_event(6,32);
             g_disconnect_tick = get_tick();  // 断联保护：MIT消息到达时刷新
 
             float target_pos = *(float*)&frame->data[0];
@@ -231,18 +256,17 @@ static void parse_frame(CanFrame *frame)
                 target_vel = -target_vel;
                 target_cur = -target_cur;
             }
+            if (frame->dlc == 16 && (!isfinite(target_pos) || !isfinite(target_vel) || !isfinite(target_cur))) WD_event(6,16);
+            wd_writing = 1;
+            __DMB();
             MotorControl.pos_set = target_pos;
             MotorControl.velocity_set = target_vel;
             MotorControl.current_mit = target_cur;
             MotorControl.Kp = *(uint16_t*)&frame->data[12]/100.0f;
             MotorControl.Kd = *(uint16_t*)&frame->data[14]/100.0f;
+            __DMB();
+            wd_writing = 0;
             frame->id = MSG_ID_TPDO_5 + mNodeID;
-            frame->dlc = 16;
-            if(ERROR_CODE)
-            {
-                frame->dlc = 20;
-                *(uint16_t*)&frame->data[16] = ERROR_CODE;
-            }
 
             int16_t Motor_Temp = MOTOR_TEMPERATURE * 10;
             int16_t Drive_Temp = DRV_TEMPERATURE * 10;
@@ -253,13 +277,18 @@ static void parse_frame(CanFrame *frame)
                 feedback_pos = -feedback_pos;
                 feedback_vel = -feedback_vel;
             }
+            if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+                /* Normalize AFTER polarity conversion for both MIT replies. */
+                if (feedback_pos < 0.0f) feedback_pos += M_2PI;
+                if (feedback_pos >= M_2PI) feedback_pos -= M_2PI;
+            }
             *(float*)&frame->data[0] = feedback_pos;
             *(float*)&frame->data[4] = feedback_vel;
             *(float*)&frame->data[8] = ACTUAL_TORQUE; 
             *(int16_t*)&frame->data[12] = Motor_Temp;
             *(int16_t*)&frame->data[14] = Drive_Temp;
 
-            send_to_host_or_enqueue(frame);
+            send_mit_feedback(frame);
             break;
 		}
            
@@ -267,6 +296,7 @@ static void parse_frame(CanFrame *frame)
         {
             if(GET_NODE_ID(frame->id) != mNodeID) break;
             mHeartbeatConsumerTick = get_tick();
+            if (frame->dlc != 16) WD_event(6,32);
             g_disconnect_tick = get_tick();  // 断联保护：MIT消息到达时刷新
 
             if( MC_get_state() != MCS_OPERATION)
@@ -287,19 +317,18 @@ static void parse_frame(CanFrame *frame)
                 target_vel = -target_vel;
                 target_cur = -target_cur;
             }
+            if (frame->dlc == 16 && (!isfinite(target_pos) || !isfinite(target_vel) || !isfinite(target_cur))) WD_event(6,16);
+            wd_writing = 1;
+            __DMB();
             MotorControl.pos_set = target_pos;
             MotorControl.velocity_set = target_vel;
             MotorControl.current_mit = target_cur;
             MotorControl.Kp = *(uint16_t*)&frame->data[12]/100.0f;
             MotorControl.Kd = *(uint16_t*)&frame->data[14]/100.0f;
+            __DMB();
+            wd_writing = 0;
 
             frame->id = MSG_ID_TPDO_5 + mNodeID;
-            frame->dlc = 16;
-            if(ERROR_CODE)
-            {
-                frame->dlc = 20;
-                *(uint16_t*)&frame->data[16] = ERROR_CODE;
-            }
 	
             int16_t Motor_Temp = MOTOR_TEMPERATURE * 10;
             int16_t Drive_Temp = DRV_TEMPERATURE * 10;
@@ -311,13 +340,18 @@ static void parse_frame(CanFrame *frame)
                 feedback_pos = -feedback_pos;
                 feedback_vel = -feedback_vel;
             }
+            if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+                /* Normalize AFTER polarity conversion for both MIT replies. */
+                if (feedback_pos < 0.0f) feedback_pos += M_2PI;
+                if (feedback_pos >= M_2PI) feedback_pos -= M_2PI;
+            }
             *(float*)&frame->data[0] = feedback_pos;
             *(float*)&frame->data[4] = feedback_vel;
             *(float*)&frame->data[8] = ACTUAL_TORQUE; 
             *(int16_t*)&frame->data[12] = Motor_Temp;
             *(int16_t*)&frame->data[14] = Drive_Temp;
 
-            send_to_host_or_enqueue(frame);
+            send_mit_feedback(frame);
             break;		
         }				
         case MSG_ID_DFU:
@@ -414,6 +448,7 @@ void COM_CAN_rx_callback(void)
 {
     CanFrame rxframe;
     while (can_rx(&rxframe)) {
+        if (fifoBuf_getFree(rx_fifo) < sizeof(CanFrame)) WD_event(6,2);
         fifoBuf_putData(rx_fifo, &rxframe, sizeof(CanFrame));
     }
 }

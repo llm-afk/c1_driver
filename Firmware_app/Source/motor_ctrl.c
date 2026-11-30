@@ -1,3 +1,4 @@
+#include "wheel_diag.h"
 #include "motor_ctrl.h"
 #include "motion_planner.h"
 #include "encoder.h"
@@ -545,6 +546,7 @@ int MC_set_state(tMCState state)
 
 void MC_reset_home(void)
 {
+    WD_event(7,64);
 //    int ex = ENCODER_EX_read_rectified();
 //    if(ex != -1){
 //        float c0 = 24 * Encoder.count_in_cpr / ENCODER_CPR_F;
@@ -601,6 +603,8 @@ static void operation_mode_reset(void)
     
     MotorControl.cmd_update = false;
 
+    WD_source(4);
+    WD_event(7,2);
     MotorControl.current_set = 0;
     MotorControl.velocity_set = 0;
     MotorControl.position_set = shadow_count;
@@ -752,6 +756,7 @@ static void profile_velocity_execute(void)
 
         MP_trapezoid_vel_execute(&vel, &acc);
 
+        WD_event(7,2);
         MotorControl.velocity_set = USR_TO_INTER(vel);
         MotorControl.current_ff = INTER_ACC_TO_CURRENT_FF(USR_TO_INTER(acc));
     }
@@ -798,6 +803,7 @@ static void profile_torque_execute(void)
         float torque;
 				
         MP_trapezoid_torque_execute(&torque);
+        WD_source(3);
         MotorControl.current_set = torque / MOTOR_TORQUE_CONSTANT;
     }else{
         SW_TARGET_REACHED_SET();
@@ -1446,6 +1452,7 @@ static inline void motor_mit_control(void)
         damp_tau = CLAMP(damp_tau, -TORQUE_LIMIT, +TORQUE_LIMIT);
         float iq_target = TORQUE_TO_IQ(damp_tau);
         iq_target = CLAMP(iq_target, -PEAK_IQ_CURRENT, +PEAK_IQ_CURRENT);
+        WD_source(2);
         MotorControl.current_set = iq_target;
 
         if(g_disconnect_state == DISCONNECT_STATE_DAMPING) {
@@ -1463,16 +1470,26 @@ static inline void motor_mit_control(void)
         m_damp_timer = 0;  // 正常通信时复位阻尼计时器
     }
 
+    if (wd_writing) WD_event(6,4);
     pos_err = (MotorControl.pos_set - raw_rad_data)/1.0f;
+    if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+        /* Circular position control: shortest error in [-pi, pi). */
+        pos_err = fmodf(pos_err, M_2PI);
+        if (pos_err >= M_PI) pos_err -= M_2PI;
+        else if (pos_err < -M_PI) pos_err += M_2PI;
+    }
     vel_err = (MotorControl.velocity_set - Velocity_Filtered)/1.0f;
 
 
       tau_l =
       MotorControl.Kp * pos_err +
         MotorControl.Kd * vel_err + MotorControl.current_mit;  // ⭐ 前馈力矩
+    if (isfinite(tau_l) && fabsf(tau_l) > TORQUE_LIMIT) WD_event(4,4);
     tau_l = CLAMP(tau_l, -TORQUE_LIMIT, +TORQUE_LIMIT);
     float iq_target = TORQUE_TO_IQ(tau_l);
+    if (isfinite(iq_target) && fabsf(iq_target) > PEAK_IQ_CURRENT) WD_event(4,4);
     iq_target = CLAMP(iq_target, -PEAK_IQ_CURRENT, +PEAK_IQ_CURRENT);
+    WD_mit(iq_target);
     MotorControl.current_set = iq_target;
 		
 //		MotorControl.enabled_loop = ENABLED_LOOP_CURRENT;
@@ -1486,6 +1503,7 @@ void MC_high_priority_task(void)
         return;
     }
 
+    WD_begin();
     SOC_read_phase_currents(&MotorControl.Ia, &MotorControl.Ib, &MotorControl.Ic);
 
     static uint8_t tick = 0;
@@ -1530,7 +1548,6 @@ void MC_high_priority_task(void)
     }
 
     estimate_phase_resistance();
-    SOC_prepare_current_sampling();
 }
 
 static inline void current_ctrl_loop(void)
@@ -1557,6 +1574,7 @@ static inline void current_ctrl_loop(void)
     // Expose targets for HSS monitoring
     MotorControl.id_target = id_set;
     MotorControl.iq_target = iq_set;
+    WD_current(iq_set);
 
     // Current ctrl
     float Vd = PI_compute_serial(&MotorControl.PID_Id, id_set - MotorControl.id_filtered, -MotorControl.MaxModulateVoltage, +MotorControl.MaxModulateVoltage, -MotorControl.MaxModulateVoltage, +MotorControl.MaxModulateVoltage, 0);
@@ -1571,7 +1589,10 @@ static inline void set_phase_voltage(float Valpha, float Vbeta)
     uint8_t sector;
 
     // DQ Limit
-    utils_saturate_vector_2d(&Valpha, &Vbeta, SQRT3_BY_2 * MAX_MODULATION);
+    if (utils_saturate_vector_2d(&Valpha, &Vbeta, SQRT3_BY_2 * MAX_MODULATION) &&
+        WD_enabled()) {
+        WD_event(4,8);
+    }
 
     if (Vbeta >= 0.0f) {
         if (Valpha >= 0.0f) {
@@ -1690,6 +1711,7 @@ inline void MC_modulate(float Vd, float Vq, float phase)
     const float V_to_mod = 1.5f / MotorControl.BusVoltage;
     MotorControl.mod_d = Vd * V_to_mod;
     MotorControl.mod_q = Vq * V_to_mod;
+    if (!isfinite(MotorControl.mod_d) || !isfinite(MotorControl.mod_q) || !isfinite(phase)) WD_event(6,8);
 
     float sint = arm_sin_f32(phase);
     float cost = arm_cos_f32(phase);

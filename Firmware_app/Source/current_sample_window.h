@@ -12,10 +12,6 @@
 #define CURRENT_SAMPLE_TRIGGER_ADVANCE_TICKS 90u
 #define CURRENT_SAMPLE_MIN_LOW_TICKS         150u
 
-/* Four injected ranks at 30 MHz. The last B aperture ends at most 3.01 us
-   after the PWM peak (wheel trigger). Keep 4 us on each side for paired reads. */
-#define CURRENT_SAMPLE_PAIR_MARGIN_TICKS     480u
-
 /* Move zero-vector time to the all-low-side state only when necessary.
    Applying the SAME offset to all three compares preserves their
    differences (line-voltage commands) and never makes a compare negative. */

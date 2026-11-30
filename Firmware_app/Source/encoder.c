@@ -1,3 +1,4 @@
+#include "wheel_diag.h"
 #include "encoder.h"
 #include "com_can.h"
 #include "util.h"
@@ -46,6 +47,10 @@ static void save_encoder_config(void)
 
 void ENCODER_calib_start(void)
 {
+    wd_calibrating = true;
+    wd_calib_epoch++;
+    wd_calib_done = false;
+    WD_event(7,16);
     // 每次重新开始校准时，清空上一次可能的磁铁丢失报错
     if(ERROR_IS_SET(ERR_ENC_MISSING)) 
     {
@@ -65,6 +70,9 @@ void ENCODER_calib_start(void)
 
 void ENCODER_calib_end(void)
 {
+    if (!wd_calib_done) WD_event(7,8);
+    wd_calib_epoch++;
+    wd_calibrating = false;
     // 故意留空：如果校准失败报错了，让红灯一直挂着，直到下次重新校准
 }
 
@@ -299,6 +307,8 @@ void ENCODER_calib_loop(float dt)
                 Encoder.Config.calib_valid = true;
                 
                 save_encoder_config();
+                wd_calib_done = true;
+                WD_event(7,4);
                 
                 MC_set_state(MCS_IDLE);
                 Encoder.Calib.calib_step ++;
@@ -361,7 +371,7 @@ typedef struct {
 } tMT6816Filter;
 
 static int32_t mt6816_filter_sample(tMT6816Filter *filter, uint16_t data,
-                                   uint32_t timestamp)
+                                   uint32_t timestamp, bool primary)
 {
     /* SysTick is a 24-bit down-counter. Accumulate across rejected reads
      * so a lost frame cannot make the next real displacement look too big. */
@@ -374,6 +384,9 @@ static int32_t mt6816_filter_sample(tMT6816Filter *filter, uint16_t data,
     }
 
     if (!mt6816_parity_valid(data)) {
+        if (primary && WD_enabled()) {
+            WD_event(6,4096);
+        }
         if (filter->angle < 0) filter->candidate = -1;
         return filter->angle;
     }
@@ -396,6 +409,9 @@ static int32_t mt6816_filter_sample(tMT6816Filter *filter, uint16_t data,
                               MT6816_STEP_TICKS - 1u) / MT6816_STEP_TICKS);
     if (limit < 1) limit = 1;
     if (ABS(delta) > limit) {
+        if (primary && WD_enabled()) {
+            WD_event(6,2048);
+        }
         if (filter->angle < 0) {
             filter->candidate = angle;
             filter->age_ticks = 0;
@@ -418,13 +434,21 @@ static int32_t mt6816_filter_sample(tMT6816Filter *filter, uint16_t data,
         const float lag_periods = (float)MT6816_SPEED_FILTER_TICKS / MT6816_STEP_TICKS;
         float allowance = MT6816_NOISE_COUNTS + MT6816_SPEED_MARGIN * fabsf(prediction) +
                           accel_step * periods * (lag_periods + 0.5f * periods);
-        if (fabsf(residual) > allowance) return filter->angle;
+        if (fabsf(residual) > allowance) {
+            if (primary && WD_enabled()) {
+                WD_event(6,1024);
+            }
+            return filter->angle;
+        }
     }
 
     /* Nothing above this point may update speed from a rejected sample.
      * A long gap can hide complete turns, so reseed speed from subsequent
      * accepted short-interval samples instead of an ambiguous delta. */
     if (filter->age_ticks >= MT6816_HALF_TURN_TICKS) {
+        if (primary && WD_enabled()) {
+            WD_event(6,512);
+        }
         filter->speed_valid = false;
         filter->step_velocity = 0.0f;
         filter->speed_delta = 0;
@@ -478,7 +502,7 @@ int32_t ENCODER_EX_read(void)
     
     sample_data = ((data[0] & 0x00FF) << 8) | (data[1] & 0x00FF);
     
-    return mt6816_filter_sample(&filter, sample_data, get_timestamp());
+    return mt6816_filter_sample(&filter, sample_data, get_timestamp(), false);
 }
 
 int32_t ENCODER_read(void)
@@ -501,7 +525,9 @@ int32_t ENCODER_read(void)
     
     sample_data = ((data[0] & 0x00FF) << 8) | (data[1] & 0x00FF);
     
-    return mt6816_filter_sample(&filter, sample_data, get_timestamp());
+    int32_t result = mt6816_filter_sample(&filter, sample_data, get_timestamp(), true);
+    if (WD_enabled()) WD_encoder_age(filter.age_ticks, result >= 0);
+    return result;
 }
 float raw_rad_data = 0.0f;
 	int init_in;
@@ -674,6 +700,10 @@ void multi_encoder(void)
         int16_t enc_err = enc_err_mes - enc_err_config;  
         
         pos_fast_offset = enc_err / ((((float)g_multi_sec_gear - (float)g_multi_pri_gear) / (float)g_multi_sec_gear) * 65536.0f) * M_2PI; // 计算出转子上电瞬间相对零点的偏移
+        if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+            /* Keep the startup offset within one output revolution. */
+            pos_fast_offset = fmodf_pos(pos_fast_offset, M_2PI * g_gear_ratio);
+        }
         init = 1;
     }
 
@@ -691,9 +721,18 @@ void multi_encoder(void)
     if(enc_degree_delta > ENCODER_CPR_DIV) enc_degree_delta -= ENCODER_CPR;
     else if(enc_degree_delta < -ENCODER_CPR_DIV) enc_degree_delta += ENCODER_CPR;
     enc_degree_fast_sum += enc_degree_delta;
+    if (g_current_branch == BRANCH_A2_JIEKE_WHEEL) {
+        /* Reduce integer counts BEFORE conversion to float (wheel ratio: 5:1). */
+        const int32_t counts_per_turn = (int32_t)(ENCODER_CPR * g_gear_ratio);
+        if (enc_degree_fast_sum >= counts_per_turn) enc_degree_fast_sum -= counts_per_turn;
+        else if (enc_degree_fast_sum < 0) enc_degree_fast_sum += counts_per_turn;
+    }
     enc_degree_last = Encoder.count_in_cpr;
     
-    raw_rad_data = (pos_fast_offset + (enc_degree_fast_sum / (float)ENCODER_CPR * M_2PI)) / g_gear_ratio; 
+    raw_rad_data = (pos_fast_offset + (enc_degree_fast_sum / (float)ENCODER_CPR * M_2PI)) / g_gear_ratio;
+    if (g_current_branch == BRANCH_A2_JIEKE_WHEEL && raw_rad_data >= M_2PI) {
+        raw_rad_data -= M_2PI;
+    }
 }
 
 
@@ -760,6 +799,8 @@ void ENCODER_loop(void)
     while(delta_pos > +ENCODER_CPR_DIV) delta_pos -= ENCODER_CPR_F;
     while(delta_pos < -ENCODER_CPR_DIV) delta_pos += ENCODER_CPR_F;
     // PLL feedback
+    if (WD_enabled() && MC_get_state() == MCS_OPERATION &&
+        WD_pwm() && fabsf(delta_pos)*MOTOR_POLE_PAIRS > (30.0f*16384.0f/360.0f)) WD_event(6,256);
     Encoder.pll_pos += ENCODER_PLL_DT * Encoder.pll_kp * delta_pos;
     while(Encoder.pll_pos > ENCODER_CPR) Encoder.pll_pos -= ENCODER_CPR_F;
     while(Encoder.pll_pos < 0          ) Encoder.pll_pos += ENCODER_CPR_F;
